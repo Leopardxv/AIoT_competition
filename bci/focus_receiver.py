@@ -4,24 +4,19 @@
 import socket
 import json
 import time
-from collections import deque
+from focus_processing import FocusProcessor
 
 LISTEN_PORT = 12345
-SMOOTH_SAMPLES = 10
 
 class FocusReceiver:
-    def __init__(self, port=LISTEN_PORT, smooth_n=SMOOTH_SAMPLES):
+    def __init__(self, port=LISTEN_PORT):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("0.0.0.0", port))
         self.sock.settimeout(1.0)
-        self.history = deque(maxlen=smooth_n)
+        self.processor = FocusProcessor()
         self.count = 0
         self.last_print = 0
-
-    def smoothed(self, val):
-        self.history.append(val)
-        return sum(self.history) / len(self.history)
 
     def run(self):
         print(f"Listening for Focus data on UDP port {LISTEN_PORT}...")
@@ -34,8 +29,11 @@ class FocusReceiver:
                 self.count += 1
                 now = time.time()
 
-                val = msg["data"]
-                sm = self.smoothed(val)
+                val = msg.get("data")
+                sm = self.processor.update(val)
+                if sm is None:
+                    continue
+                val = float(val)
 
                 if now - self.last_print >= 0.2:
                     bar = "#" * int(val * 40)

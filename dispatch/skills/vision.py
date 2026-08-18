@@ -1,5 +1,5 @@
 """Vision Skill — camera capture + YOLOv5s detection + LLM interpretation."""
-import ctypes, time, os, numpy as np
+import ctypes, json, time, os, numpy as np
 from ctypes import *
 from .base import Skill
 
@@ -18,6 +18,19 @@ COCO_NAMES = [
     "refrigerator","book","clock","vase","scissors","teddy bear",
     "hair drier","toothbrush",
 ]
+
+_LABELS_PATH = "/home/elf/Projects/models/yolo_labels.json"
+
+
+def active_labels():
+    try:
+        with open(_LABELS_PATH, "r", encoding="utf-8") as handle:
+            labels = json.load(handle)
+        if isinstance(labels, list) and all(isinstance(label, str) and label for label in labels):
+            return labels
+    except (OSError, ValueError):
+        pass
+    return COCO_NAMES
 
 
 class VisionSkill(Skill):
@@ -118,6 +131,10 @@ class VisionSkill(Skill):
 
     @staticmethod
     def _postprocess(outputs, orig_w, orig_h, conf_thresh=0.35, iou_thresh=0.45):
+        # Official YOLOv5 ONNX exports a decoded flat tensor, while the bundled
+        # RKNN model exposes three detection heads. Keep both formats valid.
+        if len(outputs) == 1:
+            return VisionSkill._postprocess_flat(outputs[0], orig_w, orig_h, conf_thresh, iou_thresh)
         strides = [8, 16, 32]
         all_boxes, all_scores, all_classes = [], [], []
         for i, output in enumerate(outputs):
@@ -169,12 +186,68 @@ class VisionSkill(Skill):
             iou = w*h/(areas[i]+areas[order[1:]]-w*h)
             order = order[np.where(iou <= iou_thresh)[0] + 1]
         results = []
+        labels = active_labels()
         for i in keep:
             x1 = int(boxes[i,0] * orig_w / 640)
             y1 = int(boxes[i,1] * orig_h / 640)
             x2 = int(boxes[i,2] * orig_w / 640)
             y2 = int(boxes[i,3] * orig_h / 640)
             cls_id = int(classes[i])
-            label = COCO_NAMES[cls_id] if cls_id < len(COCO_NAMES) else str(cls_id)
+            label = labels[cls_id] if cls_id < len(labels) else str(cls_id)
             results.append({"label": label, "confidence": float(scores[i]), "box": [x1, y1, x2, y2]})
         return results
+
+    @staticmethod
+    def _postprocess_flat(output, orig_w, orig_h, conf_thresh=0.35, iou_thresh=0.45):
+        predictions = np.asarray(output)
+        if predictions.ndim == 3:
+            predictions = predictions[0]
+        if predictions.ndim != 2:
+            return []
+        if predictions.shape[0] < predictions.shape[1] and predictions.shape[0] <= 256:
+            predictions = predictions.T
+        if predictions.shape[1] < 6:
+            return []
+
+        objectness = predictions[:, 4]
+        class_scores = predictions[:, 5:]
+        classes = class_scores.argmax(axis=1)
+        scores = objectness * class_scores[np.arange(len(predictions)), classes]
+        mask = scores > conf_thresh
+        if not mask.any():
+            return []
+        selected = predictions[mask]
+        scores = scores[mask]
+        classes = classes[mask]
+        boxes = np.empty((len(selected), 4), dtype=np.float32)
+        boxes[:, 0] = selected[:, 0] - selected[:, 2] / 2
+        boxes[:, 1] = selected[:, 1] - selected[:, 3] / 2
+        boxes[:, 2] = selected[:, 0] + selected[:, 2] / 2
+        boxes[:, 3] = selected[:, 1] + selected[:, 3] / 2
+        areas = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+        order = scores.argsort()[::-1]
+        keep = []
+        while order.size:
+            index = order[0]
+            keep.append(index)
+            xx1 = np.maximum(boxes[index, 0], boxes[order[1:], 0])
+            yy1 = np.maximum(boxes[index, 1], boxes[order[1:], 1])
+            xx2 = np.minimum(boxes[index, 2], boxes[order[1:], 2])
+            yy2 = np.minimum(boxes[index, 3], boxes[order[1:], 3])
+            width = np.maximum(0, xx2 - xx1)
+            height = np.maximum(0, yy2 - yy1)
+            iou = width * height / (areas[index] + areas[order[1:]] - width * height + 1e-9)
+            order = order[np.where(iou <= iou_thresh)[0] + 1]
+
+        labels = active_labels()
+        return [
+            {
+                "label": labels[int(classes[index])] if int(classes[index]) < len(labels) else str(int(classes[index])),
+                "confidence": float(scores[index]),
+                "box": [
+                    int(boxes[index, 0] * orig_w / 640), int(boxes[index, 1] * orig_h / 640),
+                    int(boxes[index, 2] * orig_w / 640), int(boxes[index, 3] * orig_h / 640),
+                ],
+            }
+            for index in keep
+        ]

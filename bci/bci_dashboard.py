@@ -6,7 +6,6 @@ BCI 实时仪表盘 - OpenBCI Cyton+Daisy (16ch) → 8ch 有效电极
 import sys, os, time, json, socket, threading
 from collections import deque
 import numpy as np
-import cv2
 
 # 添加 communication 模块路径
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
@@ -14,9 +13,12 @@ from scipy.signal import resample
 from PyQt5 import QtCore, QtWidgets, QtGui
 import pyqtgraph as pg
 
-from yolo.inference import YoloEmotionRecognizer
-from yolo.fusion import fuse
 from ros2_bridge import ROS2Bridge
+from focus_processing import FocusProcessor
+from context_state import update_context
+from dashboard_tuya import DashboardTuyaReporter
+
+VOICE_CONTROL_PATH = '/run/user/1000/elf-light-control.json'
 
 # ============================================================
 # 通道映射 (对应约束文档 CONSTRAINTS.md)
@@ -35,7 +37,9 @@ EEG_PORT = 12346
 SAMPLE_RATE = 125
 MODEL_INPUT_SAMPLES = 200
 WINDOW_SAMPLES = 5 * SAMPLE_RATE
-WAVEFORM_MS = 33
+# 10 FPS is visually continuous for a five-second EEG trace and avoids
+# redrawing eight plots at 20 FPS. Acquisition remains exactly 125 Hz.
+WAVEFORM_MS = 100
 EMOTION_MS = 1500
 
 
@@ -90,21 +94,44 @@ class UDPReceiver(QtCore.QThread):
 class RingBuffer:
     def __init__(self, nch, maxlen=2000):
         self.nch = nch
+        self.maxlen = maxlen
         self.lock = threading.Lock()
-        self.buf = deque(maxlen=maxlen)
+        self._data = np.zeros((maxlen, nch), dtype=np.float32)
+        self._size = 0
+        self._write = 0
 
     def push(self, frame):
+        self.push_many(np.asarray(frame, dtype=np.float32).reshape(1, self.nch))
+
+    def push_many(self, frames):
+        values = np.ascontiguousarray(frames, dtype=np.float32)
+        if values.ndim != 2 or values.shape[1] != self.nch:
+            raise ValueError(f'expected (N, {self.nch}) frames, got {values.shape}')
+        if not len(values):
+            return
+        values = values[-self.maxlen:]
         with self.lock:
-            self.buf.append(np.array(frame, dtype=np.float32))
+            first = min(len(values), self.maxlen - self._write)
+            self._data[self._write:self._write + first] = values[:first]
+            remaining = len(values) - first
+            if remaining:
+                self._data[:remaining] = values[first:]
+            self._write = (self._write + len(values)) % self.maxlen
+            self._size = min(self.maxlen, self._size + len(values))
+
+    def __len__(self):
+        with self.lock:
+            return self._size
 
     def tail(self, n=None):
         with self.lock:
-            if not self.buf:
+            if not self._size:
                 return np.zeros((0, self.nch), dtype=np.float32)
-            arr = np.array(list(self.buf), dtype=np.float32)
-        if n and len(arr) > n:
-            return arr[-n:]
-        return arr
+            count = self._size if n is None else min(n, self._size)
+            start = (self._write - count) % self.maxlen
+            if start + count <= self.maxlen:
+                return self._data[start:start + count].copy()
+            return np.vstack((self._data[start:], self._data[:(start + count) % self.maxlen]))
 
 
 # ----- 波形面板 (8 通道, 匹配 OpenBCI GUI) -----
@@ -113,6 +140,7 @@ class WaveformPanel(pg.GraphicsLayoutWidget):
         super().__init__()
         self.setBackground('k')
         self.curves = []
+        self._x = np.arange(WINDOW_SAMPLES, dtype=np.float32)
         self.val_texts = []  # 当前电压值显示
 
         for i, (label, color) in enumerate(zip(CH_LABELS, CH_COLORS)):
@@ -135,7 +163,7 @@ class WaveformPanel(pg.GraphicsLayoutWidget):
         """data_8ch: (N, 8), 列对应 CH_LABELS 顺序"""
         if len(data_8ch) < 2:
             return
-        x = np.arange(len(data_8ch))
+        x = self._x[:len(data_8ch)]
         for i in range(8):
             self.curves[i].setData(x, data_8ch[:, i])
 
@@ -174,7 +202,7 @@ class FocusPanel(QtWidgets.QWidget):
         self.val.setText(f'{v:.2f}')
         self.bar.setValue(int(v * 100))
         if v < 0.3:
-            self.status.setText('放松中')
+            self.status.setText('分心')
             self.status.setStyleSheet('color:#00ccff;font-size:12pt')
         elif v < 0.7:
             self.status.setText('普通')
@@ -190,7 +218,7 @@ class EmotionPanel(QtWidgets.QWidget):
         super().__init__()
         l = QtWidgets.QVBoxLayout(self)
         l.setContentsMargins(10, 5, 10, 5)
-        t = QtWidgets.QLabel('情绪 Emotion (多模态融合)')
+        t = QtWidgets.QLabel('情绪 Emotion (EEG)')
         t.setStyleSheet('color:#aaa;font-size:14pt;font-weight:bold')
         t.setAlignment(QtCore.Qt.AlignCenter)
         l.addWidget(t)
@@ -206,26 +234,18 @@ class EmotionPanel(QtWidgets.QWidget):
                 f"QProgressBar::chunk{{background:{color};border-radius:2px}}")
             l.addWidget(bar)
             self.bars.append(bar)
-        self.mod_label = QtWidgets.QLabel('模态: EEG ○  YOLO ○')
-        self.mod_label.setStyleSheet('color:#666;font-size:9pt')
-        self.mod_label.setAlignment(QtCore.Qt.AlignCenter)
-        l.addWidget(self.mod_label)
         l.addStretch()
 
-    def set_probs(self, fused, eeg=None, yolo=None):
-        for i, p in enumerate(fused):
+    def set_probs(self, probs):
+        for i, p in enumerate(probs):
             self.bars[i].setValue(int(p * 100))
-        parts = []
-        parts.append('EEG ●' if eeg is not None else 'EEG ○')
-        parts.append('YOLO ●' if yolo is not None else 'YOLO ○')
-        self.mod_label.setText('  '.join(parts))
 
 
 # ----- 主窗口 -----
 class BCIDashboard(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle('BCI 实时仪表盘 (EEG + YOLO 多模态)')
+        self.setWindowTitle('BCI 实时仪表盘 (EEG 情绪)')
         self.setStyleSheet('background-color:#1a1a1a')
         self.resize(1100, 800)
 
@@ -234,20 +254,28 @@ class BCIDashboard(QtWidgets.QMainWindow):
         self.buf_8 = RingBuffer(8)
         self._samples = 0
         self._rate_t0 = time.time()
+        self._wave_dirty = False
+        # The estimator already uses a six-second spectral window. A short
+        # transport EMA removes percentage flicker without adding seconds of
+        # avoidable cloud latency.
+        self._focus_processor = FocusProcessor(half_life_seconds=0.6)
+        self._last_voice_control_time = 0
+
+        # Normal desktop startup uses the one background bridge for TuyaLink,
+        # music downlink and OpenAPI lamp forwarding.  Keeping the GUI out of
+        # MQTT avoids duplicate connections for the same TuyaLink device.
+        self.tuya = None
+        if os.environ.get("BCI_TUYA_MODE", "embedded").lower() != "service":
+            try:
+                self.tuya = DashboardTuyaReporter()
+                self.tuya.start()
+                print('[Tuya] 仪表盘直连云端已启动')
+            except Exception as e:
+                print(f'[WARN] Tuya 云端上传未启用: {e}')
 
         # NPU
         self._rknn = None
         self._init_npu()
-
-        # YOLO 视觉 (后台加载，不阻塞 GUI)
-        self._yolo = None
-        self._yolo_probs = None
-        self._yolo_lock = threading.Lock()
-        self._yolo_cap = None
-        self._yolo_frame = None
-        self._yolo_running = True
-        self._yolo_ready = threading.Event()
-        threading.Thread(target=self._init_yolo, daemon=True).start()
 
         # 二进制协议发送器
         try:
@@ -289,47 +317,11 @@ class BCIDashboard(QtWidgets.QMainWindow):
         self._timer_rate.timeout.connect(self._show_rate)
         self._timer_rate.start(2000)
 
-    def _init_yolo(self):
-        try:
-            self._yolo = YoloEmotionRecognizer(device='cpu')
-            self._yolo_cap = cv2.VideoCapture(21)
-            self._yolo_cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-            self._yolo_cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-            if not self._yolo_cap.isOpened():
-                print('[WARN] 摄像头 21 无法打开, 尝试 0')
-                self._yolo_cap = cv2.VideoCapture(0)
-            if self._yolo_cap.isOpened():
-                print('[YOLO] 摄像头已启动')
-                self._yolo_ready.set()
-                self._yolo_loop()
-            else:
-                print('[WARN] 无可用摄像头, YOLO 仅作回退')
-                self._yolo_cap = None
-                self._yolo_ready.set()
-        except Exception as e:
-            print(f'[WARN] YOLO 初始化失败: {e}')
-            self._yolo = None
-            self._yolo_cap = None
-            self._yolo_ready.set()
-
-    def _yolo_loop(self):
-        skip_frames = 3
-        frame_count = 0
-        while self._yolo_running and self._yolo_cap and self._yolo_cap.isOpened():
-            ok, frame = self._yolo_cap.read()
-            if not ok:
-                time.sleep(0.1)
-                continue
-            frame_count += 1
-            if frame_count % (skip_frames + 1) != 0:
-                continue
-            try:
-                probs = self._yolo.get_primary_emotion(frame)
-                with self._yolo_lock:
-                    self._yolo_probs = probs
-                    self._yolo_frame = frame.copy()
-            except Exception:
-                pass
+        # The existing voice assistant writes explicit on/off intents here.
+        # The dashboard remains the only Tuya MQTT client and cloud reporter.
+        self._timer_voice_control = QtCore.QTimer()
+        self._timer_voice_control.timeout.connect(self._consume_voice_control)
+        self._timer_voice_control.start(400)
 
     def _init_npu(self):
         try:
@@ -380,11 +372,21 @@ class BCIDashboard(QtWidgets.QMainWindow):
     # ---- UDP 回调 ----
     def _on_focus(self, msg):
         if msg.get('type') == 'focus':
-            self.focus.set_value(msg['data'])
+            value = self._focus_processor.update(msg.get('data'))
+            if value is None:
+                return
+            self.focus.set_value(value)
+            # native_focus.py is the single authority for attention and signal
+            # validity. The GUI only displays its smoothed copy; writing that
+            # copy back here previously raced the acquisition service and
+            # delayed/altered the value seen by Tuya.
+            if self.tuya:
+                self.tuya.report_focus(value)
+                self.tuya.update_path_from_focus(value)
             if self.sender:
-                self.sender.send_attention(msg['data'])
+                self.sender.send_attention(value)
             if self.ros2:
-                self.ros2.publish_attention(msg['data'])
+                self.ros2.publish_attention(value)
 
     def _on_eeg(self, msg):
         if msg.get('type') not in ('timeSeriesFilt', 'timeSeriesRaw'):
@@ -400,16 +402,14 @@ class BCIDashboard(QtWidgets.QMainWindow):
         nsamp = arr.shape[1]
         self._samples += nsamp
 
-        # 写入 16ch 缓冲 (用于波形显示 - 后续提取 8ch)
-        for t in range(nsamp):
-            self.buf_16.push(arr[:, t])
-
-        # 提取 8ch 硬件序 → 情绪推理缓冲
-        ch8 = arr[HW_EXTRACT, :]  # (8, N)
-        for t in range(nsamp):
-            self.buf_8.push(ch8[:, t])
+        # Batch writes avoid a lock and a heap allocation for every sample.
+        self.buf_16.push_many(arr.T)
+        ch8 = arr[HW_EXTRACT, :].T  # (N, 8), hardware order
+        self.buf_8.push_many(ch8)
+        self._wave_dirty = True
+        for sample in ch8:
             if self.sender:
-                self.sender.push_eeg(ch8[:, t])
+                self.sender.push_eeg(sample)
 
     def _show_rate(self):
         dt = time.time() - self._rate_t0
@@ -417,7 +417,7 @@ class BCIDashboard(QtWidgets.QMainWindow):
             rate = self._samples / dt
             self._status.setText(
                 f'UDP 接收: {rate:.0f} 采样/秒 (目标 125Hz) | '
-                f'波形缓冲: {len(self.buf_16.buf)} / {self.buf_16.buf.maxlen} | '
+                f'波形缓冲: {len(self.buf_16)} / {self.buf_16.maxlen} | '
                 f'UDP包: {self.udp_eeg.packets}')
         self._samples = 0
         self._rate_t0 = time.time()
@@ -426,8 +426,25 @@ class BCIDashboard(QtWidgets.QMainWindow):
         if self.sender:
             self.sender.send_robot_velocity(linear, angular)
 
+    def _consume_voice_control(self):
+        try:
+            with open(VOICE_CONTROL_PATH, 'r', encoding='utf-8') as handle:
+                command = json.load(handle)
+            command_time = int(command.get('time', 0))
+            control = command.get('control')
+            if command_time <= self._last_voice_control_time or control not in ('on', 'off'):
+                return
+            if self.tuya and self.tuya.report_control(control):
+                self._last_voice_control_time = command_time
+                print(f'[Tuya] 语音灯控已上报: {control}')
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+
     # ---- 定时更新 ----
     def _update_wave(self):
+        if not self._wave_dirty:
+            return
+        self._wave_dirty = False
         # 从 16ch 全缓冲取数据 → 提取 8ch 硬件序 → 显示
         raw16 = self.buf_16.tail(WINDOW_SAMPLES)  # (N, 16)
         if len(raw16) > 0:
@@ -467,35 +484,38 @@ class BCIDashboard(QtWidgets.QMainWindow):
             except Exception:
                 eeg_probs = None
 
-        with self._yolo_lock:
-            yolo_probs = self._yolo_probs
+        probs = eeg_probs if eeg_probs is not None else np.array([0.0, 1.0, 0.0])
+        self.emotion.set_probs(probs.tolist())
+        update_context(emotion=(probs[0], probs[1], probs[2]))
 
-        fused = fuse(eeg_probs, yolo_probs)
-        self.emotion.set_probs(fused.tolist(), eeg=eeg_probs, yolo=yolo_probs)
+        # Only a real NPU inference is eligible for cloud emotion reporting.
+        # The neutral value above is a display fallback, never a fake cloud result.
+        if self.tuya and eeg_probs is not None:
+            self.tuya.update_emotion(*probs.tolist())
 
         if self.sender:
-            self.sender.send_emotion(*fused.tolist())
+            self.sender.send_emotion(*probs.tolist())
 
     def closeEvent(self, ev):
         self._timer_wave.stop()
         self._timer_emo.stop()
         self._timer_rate.stop()
+        self._timer_voice_control.stop()
         self.udp_focus.stop()
         self.udp_eeg.stop()
-        self._yolo_running = False
-        if self._yolo_cap:
-            self._yolo_cap.release()
         if self.ros2:
             self.ros2.shutdown()
         if self.sender:
             self.sender.stop()
+        if self.tuya:
+            self.tuya.stop()
         if self._rknn:
             self._rknn.release()
         ev.accept()
 
 
 def main():
-    pg.setConfigOptions(antialias=True)
+    pg.setConfigOptions(antialias=False)
     app = QtWidgets.QApplication(sys.argv)
     app.setStyle('Fusion')
     pal = QtGui.QPalette()

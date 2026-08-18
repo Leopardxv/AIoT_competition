@@ -15,6 +15,7 @@ warnings.filterwarnings('ignore')
 
 from flask import Flask, Response, request, render_template_string, jsonify
 from scipy.signal import resample
+from focus_processing import FocusProcessor
 
 # ============================================================
 # 配置
@@ -63,7 +64,7 @@ class SharedState:
         with self.lock:
             self.attention_value = float(v)
             if v < 0.3:
-                self.attention_status = '放松中'
+                self.attention_status = '分心'
             elif v < 0.7:
                 self.attention_status = '普通'
             else:
@@ -137,6 +138,7 @@ class SharedState:
 
 
 state = SharedState()
+focus_processor = FocusProcessor()
 
 # ============================================================
 # UDP 接收线程
@@ -186,7 +188,9 @@ class UDPReceiver(threading.Thread):
 
 def handle_focus(msg):
     if msg.get('type') == 'focus':
-        state.set_attention(msg['data'])
+        value = focus_processor.update(msg.get('data'))
+        if value is not None:
+            state.set_attention(value)
 
 
 def handle_eeg(msg):
