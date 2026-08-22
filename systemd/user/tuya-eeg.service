@@ -1,0 +1,19 @@
+[Unit]
+Description=TuyaLink bridge for the RK3588 EEG terminal
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/elf/tuya_eeg
+ExecStart=/usr/bin/python3 /home/elf/tuya_eeg/tuya_eeg_agent.py --config /home/elf/tuya_eeg/config.json --state /run/user/1000/tuya-eeg-state.json --command /home/elf/tuya_eeg/music_command.json
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+# Keep Cloud OpenAPI credentials out of code and out of config.json.  The
+# leading dash means the original EEG bridge still starts until this file is
+# deliberately configured.
+EnvironmentFile=-/home/elf/tuya_eeg/lamp_cloud.env
+
+[Install]
+WantedBy=default.target

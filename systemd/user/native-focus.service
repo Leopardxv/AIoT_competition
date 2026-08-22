@@ -1,0 +1,16 @@
+[Unit]
+Description=Lightweight OpenBCI GUI-compatible Focus service
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/elf/Projects/bci
+# Attention uses only physical channels 1..4 (zero-based 0..3). The estimator
+# performs CAR, zero-phase band filtering, 25 Hz rejection and quality gating.
+ExecStart=/home/elf/miniforge3/envs/eeg/bin/python3 /home/elf/Projects/bci/native_focus.py --serial auto --host 127.0.0.1 --port 12345 --eeg-host 127.0.0.1 --eeg-port 12346 --eeg-mode filtered --window 6 --channels 0,1,2,3 --metric attention --focus-gamma 4.0 --interval 0.05 --focus-interval 0.2
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

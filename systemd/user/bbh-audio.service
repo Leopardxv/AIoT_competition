@@ -1,0 +1,17 @@
+[Unit]
+Description=BBH Bluetooth audio routing
+After=bluetooth.target pulseaudio.service
+Wants=bluetooth.target pulseaudio.service
+
+[Service]
+Type=simple
+ExecStart=/home/elf/Projects/voice_assistant/setup_bluetooth.sh
+Restart=always
+RestartSec=5
+Nice=10
+CPUWeight=10
+MemoryMax=96M
+MemorySwapMax=0
+
+[Install]
+WantedBy=default.target

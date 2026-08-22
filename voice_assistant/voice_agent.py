@@ -43,6 +43,17 @@ from voice_assistant.focus_alert import FocusAlertMonitor
 # silently dropped the tail of otherwise valid long answers.
 MAX_VOICE_RESPONSE_CHARS = None
 _LIGHT_CONTROL_PATH = "/run/user/1000/elf-light-control.json"
+_VIRTUAL_WAKE_PATH = "/run/user/1000/elf-voice-wake.json"
+_TEXT_CHAT_REQUEST_PATH = "/run/user/1000/elf-text-chat-request.json"
+_TEXT_CHAT_RESPONSE_PATH = "/run/user/1000/elf-text-chat-response.json"
+# ELF2 40Pin physical pin 35 is labelled GPIO.25 on the board diagram.
+# On RK3588 this is GPIO3_A3, which maps to Linux legacy GPIO line 99
+# (GPIO3 base 96 + A3 offset 3).  The external pull-up holds it high;
+# pressing the button shorts the line to GND and produces a stable low.
+_PHYSICAL_WAKE_GPIO = int(os.environ.get("VOICE_GPIO_WAKE_LINE", "99"))
+_PHYSICAL_WAKE_DEBOUNCE_MS = max(
+    20, int(os.environ.get("VOICE_GPIO_WAKE_DEBOUNCE_MS", "60"))
+)
 
 
 class DeepSeekClient:
@@ -145,7 +156,7 @@ class QwenRealtimeSpeech:
             pass
         return config
 
-    def ask_text(self, prompt: str) -> str:
+    def ask_text(self, prompt: str, play_audio: bool = True) -> str:
         if not self.enabled or not self.api_key:
             raise RuntimeError("Qwen Realtime is not configured")
         try:
@@ -194,7 +205,7 @@ class QwenRealtimeSpeech:
                     elif event_type == "response.audio.delta":
                         audio = base64.b64decode(event.get("delta", ""))
                         if audio:
-                            if player is None:
+                            if play_audio and player is None:
                                 player = subprocess.Popen(
                                     ["pacat", "--playback", "--raw", "--format=s16le",
                                      "--channels=1", "--rate=24000", "--latency-msec=60"],
@@ -202,8 +213,9 @@ class QwenRealtimeSpeech:
                                     stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL,
                                 )
-                            player.stdin.write(audio)
-                            player.stdin.flush()
+                            if play_audio and player is not None:
+                                player.stdin.write(audio)
+                                player.stdin.flush()
                             audio_seen = True
                     elif event_type == "response.done":
                         break
@@ -461,6 +473,10 @@ class VoiceAgent:
         self._negative_emotion_streak = 0
         self._last_music_at = 0.0
         self.focus_alert = FocusAlertMonitor(self)
+        self._virtual_wake_seen = 0
+        self._text_chat_seen = 0
+        self._llm_lock = threading.Lock()
+        self._gpio_wake_stop = threading.Event()
 
     # ----------------------------------------------------------------
     #  Lifecycle
@@ -475,6 +491,21 @@ class VoiceAgent:
         # this voice assistant now serves the BCI focus workflow only.
         threading.Thread(target=self._monitor_bci_emotion, daemon=True).start()
         self.focus_alert.start()
+        threading.Thread(
+            target=self._monitor_virtual_wake,
+            name="dashboard-wake",
+            daemon=True,
+        ).start()
+        threading.Thread(
+            target=self._monitor_physical_wake,
+            name="gpio-wake",
+            daemon=True,
+        ).start()
+        threading.Thread(
+            target=self._monitor_text_chat,
+            name="text-chat",
+            daemon=True,
+        ).start()
 
         print("\n[1/4] Dedicated acoustic wake-word model...")
         started = time.monotonic()
@@ -528,12 +559,163 @@ class VoiceAgent:
             self.llm.cleanup()
             self.llm = None
         self._stop_event.set()
+        self._gpio_wake_stop.set()
         self.focus_alert.stop()
         print("[Agent] Goodbye.")
 
     def request_stop(self):
         """Ask the main loop to stop from a signal handler."""
         self._stop_event.set()
+
+    def _monitor_virtual_wake(self):
+        """Watch for the dashboard button without touching microphone KWS."""
+        try:
+            self._virtual_wake_seen = os.stat(_VIRTUAL_WAKE_PATH).st_mtime_ns
+        except OSError:
+            self._virtual_wake_seen = 0
+        while not self._stop_event.is_set() and not self._shutting_down.is_set():
+            try:
+                stamp = os.stat(_VIRTUAL_WAKE_PATH).st_mtime_ns
+                if stamp > self._virtual_wake_seen:
+                    self._virtual_wake_seen = stamp
+                    with open(_VIRTUAL_WAKE_PATH, 'r', encoding='utf-8') as handle:
+                        event = json.load(handle)
+                    if event.get('source') == 'dashboard_button':
+                        print('[Agent] Dashboard virtual wake detected')
+                        self._on_wake()
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                print(f'[Agent] Virtual wake event ignored: {exc}')
+            time.sleep(0.10)
+
+    def _write_text_chat_response(self, response: dict):
+        temporary = _TEXT_CHAT_RESPONSE_PATH + ".tmp"
+        try:
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump(response, handle, ensure_ascii=False)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, _TEXT_CHAT_RESPONSE_PATH)
+        except OSError as exc:
+            print(f"[TextChat] response write failed: {exc}")
+
+    def _monitor_text_chat(self):
+        """Serve dashboard text requests without entering the wake state."""
+        try:
+            self._text_chat_seen = os.stat(_TEXT_CHAT_REQUEST_PATH).st_mtime_ns
+        except OSError:
+            self._text_chat_seen = 0
+        while not self._stop_event.is_set() and not self._shutting_down.is_set():
+            try:
+                stamp = os.stat(_TEXT_CHAT_REQUEST_PATH).st_mtime_ns
+                if stamp > self._text_chat_seen:
+                    self._text_chat_seen = stamp
+                    with open(_TEXT_CHAT_REQUEST_PATH, "r", encoding="utf-8") as handle:
+                        request = json.load(handle)
+                    request_id = str(request.get("request_id", ""))
+                    question = str(request.get("question", "")).strip()
+                    if not request_id or not question:
+                        continue
+                    print(f"[TextChat] request {request_id[:8]}")
+                    try:
+                        # Serialize model calls with voice turns, but do not
+                        # set _busy and do not call _on_wake: text mode is an
+                        # independent interaction path.
+                        with self._llm_lock:
+                            answer, _ = self._ask_llm(question, play_audio=False)
+                        self._write_text_chat_response({
+                            "request_id": request_id,
+                            "ok": bool(answer),
+                            "answer": answer or "",
+                        })
+                    except Exception as exc:
+                        print(f"[TextChat] request failed: {exc}")
+                        self._write_text_chat_response({
+                            "request_id": request_id,
+                            "ok": False,
+                            "error": str(exc),
+                        })
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                print(f"[TextChat] request ignored: {exc}")
+            time.sleep(0.10)
+
+    @staticmethod
+    def _gpio_path(name: str) -> str:
+        return f"/sys/class/gpio/gpio{_PHYSICAL_WAKE_GPIO}/{name}"
+
+    def _prepare_physical_wake_gpio(self):
+        """Export GPIO3_A3 and configure it as an input.
+
+        The board uses an external pull-up resistor, so the legacy sysfs
+        interface only needs to select input mode.  Export/configuration is
+        done through the board's existing passwordless sudo rule; no GPIO
+        output operation is ever performed.
+        """
+        gpio_dir = f"/sys/class/gpio/gpio{_PHYSICAL_WAKE_GPIO}"
+        command = (
+            f"if [ ! -d {gpio_dir} ]; then "
+            f"echo {_PHYSICAL_WAKE_GPIO} > /sys/class/gpio/export; fi; "
+            f"echo in > {gpio_dir}/direction"
+        )
+        result = subprocess.run(
+            ["sudo", "-n", "sh", "-c", command],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=3,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.strip() or "GPIO setup failed")
+        return gpio_dir
+
+    def _monitor_physical_wake(self):
+        """Poll the active-low physical button with stable-state debounce."""
+        try:
+            gpio_dir = self._prepare_physical_wake_gpio()
+            value_path = os.path.join(gpio_dir, "value")
+            print(
+                f"[GPIO] Physical wake ready: GPIO3_A3/linux gpio{_PHYSICAL_WAKE_GPIO}, "
+                f"active-low, debounce={_PHYSICAL_WAKE_DEBOUNCE_MS}ms"
+            )
+        except Exception as exc:
+            print(f"[GPIO] Physical wake disabled: {exc}")
+            return
+
+        debounce = _PHYSICAL_WAKE_DEBOUNCE_MS / 1000.0
+        stable = None
+        candidate = None
+        candidate_since = 0.0
+        pressed_latched = False
+        while (
+            not self._gpio_wake_stop.is_set()
+            and not self._stop_event.is_set()
+            and not self._shutting_down.is_set()
+        ):
+            try:
+                with open(value_path, "r", encoding="ascii") as handle:
+                    level = handle.read(1) == "1"
+            except (OSError, ValueError) as exc:
+                print(f"[GPIO] Read failed, retrying: {exc}")
+                time.sleep(0.5)
+                continue
+
+            now = time.monotonic()
+            if level != candidate:
+                candidate = level
+                candidate_since = now
+            elif stable != candidate and now - candidate_since >= debounce:
+                stable = candidate
+                if stable is False and not pressed_latched:
+                    pressed_latched = True
+                    print("[GPIO] Physical button pressed → wake")
+                    self._on_wake()
+                elif stable is True:
+                    pressed_latched = False
+                    print("[GPIO] Physical button released")
+            time.sleep(0.01)
 
     # ----------------------------------------------------------------
     #  Wake callback (called from KWS audio thread — must be fast)
@@ -627,7 +809,8 @@ class VoiceAgent:
 
             # LLM inference (with knowledge base)
             started = time.monotonic()
-            answer, streamed_speech = self._ask_llm(question)
+            with self._llm_lock:
+                answer, streamed_speech = self._ask_llm(question)
             print(f"[Agent] LLM stage: {time.monotonic() - started:.2f}s")
             if not answer:
                 self._speak("我想不出答案")
@@ -674,7 +857,7 @@ class VoiceAgent:
             print(f"[Agent] LLM not available: {e}")
             self.llm = None
 
-    def _ask_llm(self, question: str):
+    def _ask_llm(self, question: str, play_audio: bool = True):
         bci_info = self._get_bci_prompt_context()
         vision_info = self._get_vision_context(question) if self._is_visual_question(question) else ""
 
@@ -720,9 +903,13 @@ class VoiceAgent:
         # prototype cannot leak into either Qwen or the local fallback.
         voice_instruction = (
             "你是脑电专注辅助助手。请用自然、简短的中文回答，不使用 Markdown。"
-            "回答要参考当前注意力状态：低于 50% 时只给最重要的结论和一个可立即执行的建议；"
+            "回答要参考当前注意力状态：低于 50% 时只给最重要的结论，"
+            "可以先说明‘检测到您注意力低，我将简洁直白地回答’；"
             "50% 到 70% 时控制在三句话内；较高时再展开解释。"
-            "建议只能围绕集中注意力：清理环境和手机干扰、拆分任务并采用 25 分钟专注、"
+            "注意力较高时，可以先说明‘检测到您注意力高，我就给您详细讲讲’。"
+            "当用户提问与注意力相关时，不受上述注意力要求和字数限制，"
+            "可以全面、具体地讲解，并根据当前注意力给出建议："
+            "清理环境和手机干扰、拆分任务并采用 25 分钟专注、"
             "一次只做一件事、保证睡眠并少糖、出现杂念时回到手头任务。"
             "不要提及矿山、毒气、事故、急救、车辆或任何未被用户询问的旧项目内容。"
             "不确定时如实说明，不编造天气、位置或传感器数据。"
@@ -752,23 +939,28 @@ class VoiceAgent:
         # preloaded local NPU model and local TTS without changing the turn.
         if self.qwen.enabled:
             try:
-                answer = self.qwen.ask_text(prompt)
+                answer = self.qwen.ask_text(prompt, play_audio=play_audio)
                 print("[Agent] Qwen Realtime response used")
-                return self._prepare_voice_text(answer), AlreadyPlayedSpeech()
+                return self._prepare_voice_text(answer), AlreadyPlayedSpeech() if play_audio else None
             except RuntimeError as exc:
                 print(f"[Agent] Qwen unavailable; using local CPU model: {exc}")
 
         if not self.llm or not self.llm.is_ready():
             return "语言模型未就绪", None
 
-        speaker = SentenceSpeechStream(self)
+        speaker = SentenceSpeechStream(self) if play_audio else None
         try:
-            answer = self.llm.execute(prompt, max_tokens=256, on_chunk=speaker.on_chunk)
+            answer = self.llm.execute(
+                prompt,
+                max_tokens=256,
+                on_chunk=speaker.on_chunk if speaker else None,
+            )
         except Exception:
-            speaker._text_queue.put(None)
-            speaker.wait()
+            if speaker:
+                speaker._text_queue.put(None)
+                speaker.wait()
             raise
-        streamed = speaker.finish()
+        streamed = speaker.finish() if speaker else False
         return self._prepare_voice_text(answer), speaker if streamed else None
 
     @staticmethod

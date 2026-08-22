@@ -74,24 +74,17 @@ class PathStabilizer:
 
 
 class EmotionStabilizer:
-    """EMA plus a sustained winner requirement for non-flickering emotion."""
+    """EMA-only emotion smoothing; the current winner is reported immediately."""
 
-    def __init__(self, ema_alpha: float = 0.25, confirm_seconds: float = 8.0,
-                 min_margin: float = 0.05):
+    def __init__(self, ema_alpha: float = 0.25):
         self.ema_alpha = ema_alpha
-        self.confirm_seconds = confirm_seconds
-        self.min_margin = min_margin
         self.scores: dict[str, float] | None = None
-        self.stable: str | None = None
-        self.candidate: str | None = None
-        self.candidate_since = 0.0
 
-    def update(self, values: dict[str, float], now: float | None = None) -> str | None:
-        now = time.monotonic() if now is None else now
+    def update(self, values: dict[str, float]) -> str | None:
         normalized = {name: max(0.0, min(1.0, float(values[name]))) for name in EMOTIONS}
         total = sum(normalized.values())
         if total <= 0:
-            return self.stable
+            return None
         normalized = {name: score / total for name, score in normalized.items()}
 
         if self.scores is None:
@@ -103,23 +96,7 @@ class EmotionStabilizer:
                 for name in EMOTIONS
             }
 
-        ranked = sorted(self.scores.items(), key=lambda item: item[1], reverse=True)
-        winner, winner_score = ranked[0]
-        if winner_score - ranked[1][1] < self.min_margin:
-            return self.stable
-        if winner == self.stable:
-            self.candidate = None
-            return self.stable
-        if winner != self.candidate:
-            self.candidate = winner
-            self.candidate_since = now
-            LOG.info("Emotion candidate %s; waiting %.1fs", winner, self.confirm_seconds)
-            return self.stable
-        if now - self.candidate_since >= self.confirm_seconds:
-            self.stable = winner
-            self.candidate = None
-            LOG.info("Stable emotion switched to %s", winner)
-        return self.stable
+        return max(self.scores, key=self.scores.get)
 
 
 class DashboardTuyaReporter:

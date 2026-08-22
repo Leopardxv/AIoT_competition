@@ -3,7 +3,7 @@
 BCI 实时仪表盘 - OpenBCI Cyton+Daisy (16ch) → 8ch 有效电极
 注意力检测 + 情绪识别 (EEG + YOLO 多模态融合) + 8ch 波形展示
 """
-import sys, os, time, json, socket, threading
+import sys, os, time, json, socket, threading, uuid
 from collections import deque
 import numpy as np
 
@@ -19,6 +19,9 @@ from context_state import update_context
 from dashboard_tuya import DashboardTuyaReporter
 
 VOICE_CONTROL_PATH = '/run/user/1000/elf-light-control.json'
+VIRTUAL_WAKE_PATH = '/run/user/1000/elf-voice-wake.json'
+TEXT_CHAT_REQUEST_PATH = '/run/user/1000/elf-text-chat-request.json'
+TEXT_CHAT_RESPONSE_PATH = '/run/user/1000/elf-text-chat-response.json'
 
 # ============================================================
 # 通道映射 (对应约束文档 CONSTRAINTS.md)
@@ -40,7 +43,11 @@ WINDOW_SAMPLES = 5 * SAMPLE_RATE
 # 10 FPS is visually continuous for a five-second EEG trace and avoids
 # redrawing eight plots at 20 FPS. Acquisition remains exactly 125 Hz.
 WAVEFORM_MS = 100
-EMOTION_MS = 1500
+EMOTION_MS = 1000
+# One shared probability smoother feeds the GUI, BCI context, Tuya and the
+# binary sender.  At the 1.5 s inference interval, alpha=0.25 prevents a
+# single bad model window from causing a full emotion jump.
+EMOTION_EMA_ALPHA = 0.25
 
 
 # ----- UDP 接收 (线程安全) -----
@@ -241,6 +248,121 @@ class EmotionPanel(QtWidgets.QWidget):
             self.bars[i].setValue(int(p * 100))
 
 
+class TextChatWindow(QtWidgets.QMainWindow):
+    """Independent text fallback UI served by the resident voice agent."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('脑电专注助手 · 文字问答')
+        self.resize(620, 520)
+        self.setStyleSheet('background-color:#1a1a1a;color:#ddd')
+        self._pending_id = None
+        self._pending_since = 0.0
+
+        central = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(central)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+
+        title = QtWidgets.QLabel('文字输入模式（不占用语音唤醒）')
+        title.setStyleSheet('color:#8fc7ff;font-size:15pt;font-weight:bold')
+        layout.addWidget(title)
+
+        self.history = QtWidgets.QTextBrowser()
+        self.history.setOpenExternalLinks(False)
+        self.history.setStyleSheet(
+            'QTextBrowser{background:#101010;border:1px solid #333;'
+            'border-radius:5px;color:#eee;font-size:12pt;padding:8px}')
+        self.history.setPlaceholderText('在这里输入问题，AI 会返回文字答案。')
+        layout.addWidget(self.history, stretch=1)
+
+        row = QtWidgets.QHBoxLayout()
+        self.input = QtWidgets.QLineEdit()
+        self.input.setPlaceholderText('输入你的问题…')
+        self.input.setStyleSheet(
+            'QLineEdit{background:#222;border:1px solid #555;border-radius:4px;'
+            'color:#fff;font-size:12pt;padding:8px}')
+        self.input.returnPressed.connect(self._send)
+        row.addWidget(self.input, stretch=1)
+        self.send_button = QtWidgets.QPushButton('发送')
+        self.send_button.setMinimumWidth(90)
+        self.send_button.setStyleSheet(
+            'QPushButton{color:#fff;background:#315f9e;border:1px solid #5c8fd8;'
+            'border-radius:5px;font-size:12pt;padding:7px 16px}'
+            'QPushButton:hover{background:#3f75bd}'
+            'QPushButton:disabled{color:#aaa;background:#333;border-color:#555}')
+        self.send_button.clicked.connect(self._send)
+        row.addWidget(self.send_button)
+        layout.addLayout(row)
+
+        self.status = QtWidgets.QLabel('就绪')
+        self.status.setStyleSheet('color:#888;font-size:10pt')
+        layout.addWidget(self.status)
+        self.setCentralWidget(central)
+
+        self._poll_timer = QtCore.QTimer(self)
+        self._poll_timer.timeout.connect(self._poll_response)
+        self._poll_timer.start(200)
+
+    def _send(self):
+        question = self.input.text().strip()
+        if not question or self._pending_id:
+            return
+        request_id = uuid.uuid4().hex
+        payload = {'request_id': request_id, 'question': question, 'time': time.time_ns()}
+        temporary = TEXT_CHAT_REQUEST_PATH + '.tmp'
+        try:
+            os.makedirs(os.path.dirname(TEXT_CHAT_REQUEST_PATH), exist_ok=True)
+            with open(temporary, 'w', encoding='utf-8') as handle:
+                json.dump(payload, handle, ensure_ascii=False)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, TEXT_CHAT_REQUEST_PATH)
+        except OSError as exc:
+            self.history.append(f'系统：发送失败：{exc}')
+            return
+
+        self.history.append(f'我：{question}')
+        self.history.append('AI：正在思考…')
+        self.input.clear()
+        self._pending_id = request_id
+        self._pending_since = time.monotonic()
+        self.send_button.setEnabled(False)
+        self.status.setText('正在请求千问或本地模型…')
+
+    def _poll_response(self):
+        if not self._pending_id:
+            return
+        if time.monotonic() - self._pending_since > 45:
+            self.history.append('系统：请求超时，语音和按键功能未受影响。')
+            self._pending_id = None
+            self.send_button.setEnabled(True)
+            self.status.setText('请求超时，可重试')
+            return
+        try:
+            with open(TEXT_CHAT_RESPONSE_PATH, 'r', encoding='utf-8') as handle:
+                response = json.load(handle)
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            return
+        if response.get('request_id') != self._pending_id:
+            return
+        answer = response.get('answer') if response.get('ok') else response.get('error', '模型未返回答案')
+        cursor = self.history.textCursor()
+        cursor.movePosition(QtGui.QTextCursor.End)
+        cursor.select(QtGui.QTextCursor.BlockUnderCursor)
+        if cursor.selectedText() == 'AI：正在思考…':
+            cursor.insertText(f'AI：{answer}')
+        else:
+            self.history.append(f'AI：{answer}')
+        self._pending_id = None
+        self.send_button.setEnabled(True)
+        self.status.setText('就绪')
+
+    def closeEvent(self, event):
+        self._poll_timer.stop()
+        event.accept()
+
+
 # ----- 主窗口 -----
 class BCIDashboard(QtWidgets.QMainWindow):
     def __init__(self):
@@ -259,6 +381,7 @@ class BCIDashboard(QtWidgets.QMainWindow):
         # transport EMA removes percentage flicker without adding seconds of
         # avoidable cloud latency.
         self._focus_processor = FocusProcessor(half_life_seconds=0.6)
+        self._emotion_probs = None
         self._last_voice_control_time = 0
 
         # Normal desktop startup uses the one background bridge for TuyaLink,
@@ -295,6 +418,8 @@ class BCIDashboard(QtWidgets.QMainWindow):
             self.ros2 = None
 
         self._build_ui()
+        self.chat_window = TextChatWindow(self)
+        self.chat_window.show()
 
         # UDP
         self.udp_focus = UDPReceiver(FOCUS_PORT)
@@ -349,6 +474,26 @@ class BCIDashboard(QtWidgets.QMainWindow):
         ml.setContentsMargins(5, 5, 5, 5)
         ml.setSpacing(4)
 
+        # A parallel, mouse-triggered wake path.  It writes a tiny atomic
+        # event file consumed by voice_assistant; the normal microphone/KWS
+        # path remains unchanged.
+        wake_row = QtWidgets.QHBoxLayout()
+        wake_row.addStretch()
+        self.virtual_wake = QtWidgets.QPushButton('🎙  涂鸦唤醒（点击）')
+        self.virtual_wake.setToolTip('点击后等同于语音唤醒，会先回应“我在”')
+        self.virtual_wake.setMinimumHeight(38)
+        self.virtual_wake.setMinimumWidth(220)
+        self.virtual_wake.setStyleSheet(
+            'QPushButton{color:#fff;background:#315f9e;border:1px solid #5c8fd8;'
+            'border-radius:6px;font-size:13pt;font-weight:bold;padding:5px 18px}'
+            'QPushButton:hover{background:#3f75bd}'
+            'QPushButton:pressed{background:#244878}'
+            'QPushButton:disabled{color:#aaa;background:#333;border-color:#555}')
+        self.virtual_wake.clicked.connect(self._trigger_virtual_wake)
+        wake_row.addWidget(self.virtual_wake)
+        wake_row.addStretch()
+        ml.addLayout(wake_row)
+
         # 波形
         self.wave = WaveformPanel()
         ml.addWidget(self.wave, stretch=6)
@@ -368,6 +513,34 @@ class BCIDashboard(QtWidgets.QMainWindow):
         self._status = QtWidgets.QLabel('等待 UDP 数据...')
         self._status.setStyleSheet('color:#666;font-size:10pt')
         ml.addWidget(self._status)
+
+    def _trigger_virtual_wake(self):
+        """Send one atomic wake event to the always-running voice assistant."""
+        try:
+            directory = os.path.dirname(VIRTUAL_WAKE_PATH)
+            os.makedirs(directory, exist_ok=True)
+            payload = {
+                'time': time.time_ns(),
+                'source': 'dashboard_button',
+            }
+            temporary = VIRTUAL_WAKE_PATH + '.tmp'
+            with open(temporary, 'w', encoding='utf-8') as handle:
+                json.dump(payload, handle, ensure_ascii=False)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, VIRTUAL_WAKE_PATH)
+            self.virtual_wake.setText('✓  已触发，等待回应…')
+            self.virtual_wake.setEnabled(False)
+            QtCore.QTimer.singleShot(1200, self._restore_virtual_wake_button)
+            print('[Voice] 仪表盘虚拟按键已触发')
+        except OSError as exc:
+            self._status.setText(f'虚拟唤醒失败: {exc}')
+            print(f'[Voice] 虚拟按键触发失败: {exc}')
+
+    def _restore_virtual_wake_button(self):
+        if hasattr(self, 'virtual_wake'):
+            self.virtual_wake.setText('🎙  涂鸦唤醒（点击）')
+            self.virtual_wake.setEnabled(True)
 
     # ---- UDP 回调 ----
     def _on_focus(self, msg):
@@ -484,7 +657,31 @@ class BCIDashboard(QtWidgets.QMainWindow):
             except Exception:
                 eeg_probs = None
 
-        probs = eeg_probs if eeg_probs is not None else np.array([0.0, 1.0, 0.0])
+        if eeg_probs is not None:
+            sample = np.asarray(eeg_probs, dtype=np.float64)
+            sample = np.clip(sample, 0.0, None)
+            total = float(sample.sum())
+            if total > 0.0:
+                sample /= total
+                if self._emotion_probs is None:
+                    self._emotion_probs = sample
+                else:
+                    self._emotion_probs = (
+                        (1.0 - EMOTION_EMA_ALPHA) * self._emotion_probs
+                        + EMOTION_EMA_ALPHA * sample
+                    )
+                    smoothed_total = float(self._emotion_probs.sum())
+                    if smoothed_total > 0.0:
+                        self._emotion_probs /= smoothed_total
+
+        # When an inference window temporarily fails, hold the last valid
+        # smooth value instead of injecting a false neutral result into the
+        # display/cloud pipeline.
+        probs = (
+            self._emotion_probs.copy()
+            if self._emotion_probs is not None
+            else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        )
         self.emotion.set_probs(probs.tolist())
         update_context(emotion=(probs[0], probs[1], probs[2]))
 
@@ -493,7 +690,7 @@ class BCIDashboard(QtWidgets.QMainWindow):
         if self.tuya and eeg_probs is not None:
             self.tuya.update_emotion(*probs.tolist())
 
-        if self.sender:
+        if self.sender and eeg_probs is not None:
             self.sender.send_emotion(*probs.tolist())
 
     def closeEvent(self, ev):
@@ -511,6 +708,8 @@ class BCIDashboard(QtWidgets.QMainWindow):
             self.tuya.stop()
         if self._rknn:
             self._rknn.release()
+        if hasattr(self, 'chat_window'):
+            self.chat_window.close()
         ev.accept()
 
 

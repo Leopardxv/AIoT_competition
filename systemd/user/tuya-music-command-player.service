@@ -1,0 +1,13 @@
+[Unit]
+Description=Play Tuya EEG music commands on RK3588
+After=network-online.target sound.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/elf/tuya_eeg
+ExecStart=/usr/bin/python3 /home/elf/tuya_eeg/music_command_player.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

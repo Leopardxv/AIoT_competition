@@ -1,0 +1,14 @@
+[Unit]
+Description=BCI dashboard to TuyaLink state adapter
+After=tuya-eeg.service
+Wants=tuya-eeg.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /home/elf/tuya_eeg/bci_to_tuya_state.py --input /run/user/1000/elf-bci-state.json --output /run/user/1000/tuya-eeg-state.json --interval 0.1 --attention-max-age 2 --emotion-confirm-seconds 8 --emotion-ema-alpha 0.25 --emotion-min-margin 0.05
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target
