@@ -91,21 +91,6 @@ class MusicPlayer:
                     self._current = "off"
 
 
-def dashboard_is_running() -> bool:
-    """The dashboard already has its own player; avoid duplicate audio."""
-    this_pid = str(os.getpid())
-    for proc in Path("/proc").iterdir():
-        if not proc.name.isdigit() or proc.name == this_pid:
-            continue
-        try:
-            command = (proc / "cmdline").read_bytes().decode("utf-8", "ignore")
-        except OSError:
-            continue
-        if "bci_dashboard.py" in command:
-            return True
-    return False
-
-
 def run(command_path: Path) -> None:
     player = MusicPlayer()
     # Tuya may re-deliver the same desired DP value.  A new write timestamp is
@@ -122,9 +107,10 @@ def run(command_path: Path) -> None:
                 last_value = value
                 if not isinstance(value, str) or value not in VALID_VALUES:
                     LOG.warning("Ignored invalid music command: %r", data)
-                elif dashboard_is_running():
-                    LOG.info("Dashboard owns music playback; command observed: %s", value)
                 else:
+                    # This service is the single music owner, including while
+                    # the graphical dashboard is open.  Keeping playback here
+                    # avoids the dashboard/service ownership deadlock.
                     player.set_track(value)
         except FileNotFoundError:
             pass
